@@ -10,16 +10,20 @@ function getBaseUrl(): string {
     process.env.NEXT_PUBLIC_HIANIME_API_BASE_URL ||
     process.env.HIANIME_API_BASE_URL;
 
-  // If envUrl is set and is NOT the decommissioned old API domain, use it
-  if (envUrl && !envUrl.includes("niga-nime-api.vercel.app")) {
+  // If envUrl is set and is NOT a decommissioned old API domain, use it
+  if (
+    envUrl &&
+    !envUrl.includes("niga-nime-api.vercel.app") &&
+    !envUrl.includes("niganime-api-v2.vercel.app")
+  ) {
     let trimmed = envUrl.replace(/\/+$/, "");
-    if (trimmed.includes("niganime-api-v2.vercel.app") && !trimmed.endsWith("/api")) {
+    if (trimmed.includes("niganime-api-v2-nine.vercel.app") && !trimmed.endsWith("/api")) {
       trimmed += "/api";
     }
     return trimmed;
   }
 
-  return "https://niganime-api-v2.vercel.app/api";
+  return "https://niganime-api-v2-nine.vercel.app/api";
 }
 
 export const HIANIME_CONFIG = {

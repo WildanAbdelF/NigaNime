@@ -1,4 +1,4 @@
-const baseUrl = process.env.HIANIME_API_BASE_URL || process.env.NEXT_PUBLIC_HIANIME_API_BASE_URL || "https://niganime-api-v2.vercel.app/api";
+const baseUrl = process.env.HIANIME_API_BASE_URL || process.env.NEXT_PUBLIC_HIANIME_API_BASE_URL || "https://niganime-api-v2-nine.vercel.app/api";
 
 const endpoints = [
   ["home", "/home"],
