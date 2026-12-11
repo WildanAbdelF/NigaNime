@@ -74,10 +74,12 @@ interface VideoPlayerContextValue {
   showFailoverPopup: boolean;
   failoverCountdown: number;
   failoverTargetServer: string;
+  activeServer: string;
   showResumePrompt: boolean;
   savedPosition: number;
   handleResume: () => void;
   handleStartOver: () => void;
+  handleRetry: () => void;
 }
 
 const VideoPlayerContext = createContext<VideoPlayerContextValue | null>(null);
@@ -142,6 +144,38 @@ const getQualitySortValue = (quality: string) => {
   return -1;
 };
 
+const getPlaybackStorageKey = (epId: string) => `niganime_playback_${epId}`;
+
+const saveSessionPlaybackPosition = (epId: string, time: number, autoResume = false) => {
+  if (!Number.isFinite(time) || time <= 1) return;
+  try {
+    const existingRaw = sessionStorage.getItem(getPlaybackStorageKey(epId));
+    const existing = existingRaw ? JSON.parse(existingRaw) : null;
+    sessionStorage.setItem(
+      getPlaybackStorageKey(epId),
+      JSON.stringify({
+        time,
+        updatedAt: Date.now(),
+        autoResume: autoResume || Boolean(existing?.autoResume),
+      })
+    );
+  } catch {}
+};
+
+const readSessionPlayback = (
+  epId: string
+): { time: number; updatedAt: number; autoResume?: boolean } | null => {
+  try {
+    const raw = sessionStorage.getItem(getPlaybackStorageKey(epId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.time === "number" && Number.isFinite(parsed.time)) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+};
+
 export default function VideoPlayer({ episodeId, server, category, episodeNumber, animeTitle, animePoster, children }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -151,12 +185,26 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
   const hlsQualityMapRef = useRef<Record<string, number>>({});
   const watchedMarkedRef = useRef(false);
   const failoverAttemptedRef = useRef(false);
-  const failoverIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const positionSaveIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const failoverIntervalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const networkRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stablePlaybackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const positionSaveIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const savedPositionRef = useRef<number>(0);
+  const lastKnownTimeRef = useRef<number>(0);
+  const pendingAutoSeekRef = useRef<number>(0);
+  const lastSessionSaveAtRef = useRef<number>(0);
+  const attemptedServersRef = useRef<Set<string>>(new Set());
+  const sourceRefreshAttemptedRef = useRef(false);
+  const mediaErrorRecoveryRef = useRef(0);
+  const networkErrorRecoveryRef = useRef(0);
   const hasResumedRef = useRef(false);
   const wantToResumeRef = useRef(false);
 
+  const [activeServer, setActiveServer] = useState(server);
+  const [sourceRetryKey, setSourceRetryKey] = useState(0);
+  const activeServerRef = useRef(activeServer);
+  const capturePlaybackPositionRef = useRef<() => number>(() => 0);
+  const triggerFailoverRef = useRef<(targetServer?: string) => void>(() => {});
   const [isLoading, setIsLoading] = useState(true);
   const [isSwitchingQuality, setIsSwitchingQuality] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -248,21 +296,59 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
   }, [availableQualities, currentQuality]);
 
   useEffect(() => {
+    setActiveServer(server);
+  }, [episodeId, server]);
+
+  useEffect(() => {
+    activeServerRef.current = activeServer;
+  }, [activeServer]);
+
+  useEffect(() => {
     // reset per-episode marker so we only mark watch completion once per load
     watchedMarkedRef.current = false;
     hasResumedRef.current = false;
     wantToResumeRef.current = false;
     failoverAttemptedRef.current = false;
     savedPositionRef.current = 0;
+    lastKnownTimeRef.current = 0;
+    pendingAutoSeekRef.current = 0;
+    attemptedServersRef.current.clear();
+    sourceRefreshAttemptedRef.current = false;
+    mediaErrorRecoveryRef.current = 0;
+    networkErrorRecoveryRef.current = 0;
     setShowResumePrompt(false);
     setShowFailoverPopup(false);
+    setUseEmbed(false);
+
+    const sessionPlayback = readSessionPlayback(episodeId);
+    if (
+      sessionPlayback?.autoResume &&
+      sessionPlayback.time > 1 &&
+      Date.now() - sessionPlayback.updatedAt < 30 * 60 * 1000
+    ) {
+      pendingAutoSeekRef.current = sessionPlayback.time;
+      lastKnownTimeRef.current = sessionPlayback.time;
+      hasResumedRef.current = true;
+      try {
+        sessionStorage.setItem(
+          getPlaybackStorageKey(episodeId),
+          JSON.stringify({
+            time: sessionPlayback.time,
+            updatedAt: sessionPlayback.updatedAt,
+            autoResume: false,
+          })
+        );
+      } catch {}
+    }
   }, [episodeId]);
 
   // Fetch saved playback position on mount
   useEffect(() => {
     const animeId = episodeId.split("?")[0];
-    
+
     const fetchSavedPosition = async () => {
+      if (pendingAutoSeekRef.current > 1) return;
+
       try {
         const response = await fetch(`/api/user/history?anime_id=${encodeURIComponent(animeId)}&episode_id=${encodeURIComponent(episodeId)}`);
         if (response.ok) {
@@ -274,15 +360,27 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
             const duration = historyEntry.duration || 0;
             const position = historyEntry.playback_position;
             const progress = duration > 0 ? position / duration : 0;
-            
+
             if (progress < 0.9) {
               savedPositionRef.current = position;
               setShowResumePrompt(true);
+              return;
             }
           }
         }
       } catch {
         // Silently fail - user may not be logged in
+      }
+
+      const sessionPlayback = readSessionPlayback(episodeId);
+      if (
+        sessionPlayback &&
+        sessionPlayback.time > 10 &&
+        Date.now() - sessionPlayback.updatedAt < 24 * 60 * 60 * 1000 &&
+        !pendingAutoSeekRef.current
+      ) {
+        savedPositionRef.current = sessionPlayback.time;
+        setShowResumePrompt(true);
       }
     };
 
@@ -292,19 +390,26 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
   // Save playback position periodically and on unload
   useEffect(() => {
     const animeId = episodeId.split("?")[0];
-    
+
     const savePosition = () => {
       const video = videoRef.current;
-      if (!video || !Number.isFinite(video.currentTime) || video.currentTime < 5) return;
-      
+      const currentTime =
+        video && Number.isFinite(video.currentTime) && video.currentTime > 0
+          ? video.currentTime
+          : lastKnownTimeRef.current;
+      if (!Number.isFinite(currentTime) || currentTime < 5) return;
+
+      saveSessionPlaybackPosition(episodeId, currentTime);
+
       fetch("/api/user/history", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
+        keepalive: true,
         body: JSON.stringify({
           anime_id: animeId,
           episode_id: episodeId,
-          playback_position: video.currentTime,
-          duration: video.duration || 0,
+          playback_position: currentTime,
+          duration: video?.duration || 0,
         }),
       }).catch(() => {});
     };
@@ -401,59 +506,96 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
     return `https://2anime.xyz/embed/${animeId}-episode-${epNum}`;
   };
 
-  // Centralized failover function — instant redirect with brief toast
+  const capturePlaybackPosition = () => {
+    const video = videoRef.current;
+    const current =
+      video && Number.isFinite(video.currentTime) && video.currentTime > 1
+        ? video.currentTime
+        : lastKnownTimeRef.current;
+    if (current > 1) {
+      lastKnownTimeRef.current = current;
+      pendingAutoSeekRef.current = current;
+      hasResumedRef.current = true;
+      setShowResumePrompt(false);
+      saveSessionPlaybackPosition(episodeId, current, true);
+    }
+    return current;
+  };
+  capturePlaybackPositionRef.current = capturePlaybackPosition;
+
+  // In-place failover: refreshes expired stream URLs or switches server without losing playback time
   const triggerFailover = (targetServer?: string) => {
     if (failoverAttemptedRef.current) return;
     failoverAttemptedRef.current = true;
 
-    const currentNorm = (server || "hd-1").toLowerCase();
-    // Default alternative: if on hd-2 -> switch to hd-1. If on hd-1 -> switch to hd-2.
-    const fallback = (targetServer || (currentNorm === "hd-2" ? "hd-1" : "hd-2")).toLowerCase();
+    capturePlaybackPositionRef.current();
 
-    // Check session storage to avoid infinite redirect loops
-    const sessionKey = `niganime_failover_${episodeId}`;
-    let attempted: string[] = [];
-    try {
-      const stored = sessionStorage.getItem(sessionKey);
-      if (stored) attempted = JSON.parse(stored);
-    } catch {}
+    const currentNorm = (activeServer || "hd-1").toLowerCase();
 
-    if (!attempted.includes(currentNorm)) {
-      attempted.push(currentNorm);
-    }
+    // First try refreshing the current server's stream URL (handles expired CDN tokens mid-episode)
+    if (!sourceRefreshAttemptedRef.current) {
+      sourceRefreshAttemptedRef.current = true;
+      setFailoverTargetServer(currentNorm);
+      setShowFailoverPopup(true);
+      setFailoverCountdown(1);
 
-    if (attempted.includes(fallback)) {
-      console.warn(`All failover servers attempted for episode ${episodeId}:`, attempted);
-      setError(`Server ${currentNorm.toUpperCase()} dan ${fallback.toUpperCase()} sedang tidak dapat memutar video ini. Silakan coba External Player.`);
+      if (failoverIntervalRef.current) {
+        clearTimeout(failoverIntervalRef.current);
+      }
+
+      failoverIntervalRef.current = setTimeout(() => {
+        failoverIntervalRef.current = null;
+        failoverAttemptedRef.current = false;
+        setError(null);
+        setShowFailoverPopup(false);
+        setSourceRetryKey((prev) => prev + 1);
+      }, 600);
       return;
     }
 
-    attempted.push(fallback);
-    try {
-      sessionStorage.setItem(sessionKey, JSON.stringify(attempted));
-    } catch {}
+    const fallback = (targetServer || (currentNorm === "hd-2" ? "hd-1" : "hd-2")).toLowerCase();
+    attemptedServersRef.current.add(currentNorm);
 
-    console.log(`Server ${server} failed, instantly switching to ${fallback.toUpperCase()}...`);
+    if (attemptedServersRef.current.has(fallback)) {
+      console.warn(`All failover servers attempted for episode ${episodeId}:`, Array.from(attemptedServersRef.current));
+      setShowFailoverPopup(false);
+      setError(`Server ${currentNorm.toUpperCase()} dan ${fallback.toUpperCase()} sedang bermasalah. Silakan coba Retry atau External Player.`);
+      return;
+    }
+
+    attemptedServersRef.current.add(fallback);
+    console.log(`Server ${activeServer} failed, switching in-place to ${fallback.toUpperCase()}...`);
     setFailoverTargetServer(fallback);
     setShowFailoverPopup(true);
     setFailoverCountdown(1);
 
     if (failoverIntervalRef.current) {
-      clearInterval(failoverIntervalRef.current);
+      clearTimeout(failoverIntervalRef.current);
     }
 
-    // Redirect after 1 second (just enough for user to see the toast)
     failoverIntervalRef.current = setTimeout(() => {
       failoverIntervalRef.current = null;
-      const targetUrl = buildWatchUrl(episodeId, { server: fallback, category });
-      window.location.replace(targetUrl);
-    }, 1000) as unknown as NodeJS.Timeout;
+      failoverAttemptedRef.current = false;
+      sourceRefreshAttemptedRef.current = false;
+      setError(null);
+      setShowFailoverPopup(false);
+      window.history.replaceState(
+        null,
+        "",
+        buildWatchUrl(episodeId, { server: fallback, category })
+      );
+      setActiveServer(fallback);
+    }, 800);
   };
+  triggerFailoverRef.current = triggerFailover;
 
   useEffect(() => {
+    const abortController = new AbortController();
+
     const fetchSources = async () => {
       setIsLoading(true);
       setError(null);
+      setUseEmbed(false);
 
       if (!episodeId || !episodeId.includes("?ep=")) {
         console.error("Invalid episodeId format:", episodeId);
@@ -464,7 +606,8 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
 
       try {
         const response = await fetch(
-          `/api/watch/sources?episodeId=${encodeURIComponent(episodeId)}&server=${encodeURIComponent(server)}&category=${encodeURIComponent(category)}`
+          `/api/watch/sources?episodeId=${encodeURIComponent(episodeId)}&server=${encodeURIComponent(activeServer)}&category=${encodeURIComponent(category)}`,
+          { signal: abortController.signal }
         );
 
         const result = await response.json();
@@ -474,12 +617,14 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
           throw new Error(result.error || `API error: ${response.status}`);
         }
 
+        if (abortController.signal.aborted) return;
+
         const data = result.data || result;
 
         // If the API auto-recovered to a different server, sync browser URL quietly
         if (result.recovery?.applied?.server) {
           const appliedServer = result.recovery.applied.server;
-          if (appliedServer.toLowerCase() !== server.toLowerCase()) {
+          if (appliedServer.toLowerCase() !== activeServer.toLowerCase()) {
             console.log(`Auto-recovered to server ${appliedServer}`);
             window.history.replaceState(
               null,
@@ -495,7 +640,7 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
         if (data?.sources && data.sources.length > 0) {
           setStreamingData(data);
           setCurrentQuality("auto");
-          const hasHls = data.sources.some((s: any) => s.isM3U8);
+          const hasHls = data.sources.some((s: StreamingSource & { type?: string }) => s.isM3U8);
           if (!hasHls && (data.embedUrl || data.sources[0]?.type === "iframe")) {
             setUseEmbed(true);
           }
@@ -504,30 +649,40 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
           throw new Error("No streaming sources available. Try a different server.");
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
         console.error("Error fetching sources:", err);
         const errorMessage = err instanceof Error ? err.message : "Failed to load video";
-        setError(errorMessage);
 
-        // Auto-failover if not already attempted
+        // API sources fetch already failed for this server; switch directly to alternate server
         if (!failoverAttemptedRef.current) {
-          const nextServer = server.toLowerCase() === "hd-2" ? "hd-1" : "hd-2";
-          triggerFailover(nextServer);
+          sourceRefreshAttemptedRef.current = true;
+          const nextServer = activeServer.toLowerCase() === "hd-2" ? "hd-1" : "hd-2";
+          triggerFailoverRef.current(nextServer);
+        } else {
+          setError(errorMessage);
         }
       } finally {
-        setIsLoading(false);
-        setIsSwitchingQuality(false);
+        if (!abortController.signal.aborted) {
+          setIsLoading(false);
+          setIsSwitchingQuality(false);
+        }
       }
     };
 
     fetchSources();
 
     return () => {
+      abortController.abort();
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [episodeId, server, category]);
+  }, [episodeId, activeServer, category, sourceRetryKey]);
+
+  const upstreamReferer = streamingData?.headers?.Referer || streamingData?.headers?.referer;
 
   useEffect(() => {
     if (!selectedSource || !videoRef.current) return;
@@ -544,44 +699,100 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
       hlsRef.current = null;
     }
 
-    // Use Vercel API proxy to bypass CORS restrictions
-    const proxyUrl = selectedSource.url.includes("/api/proxy") ? selectedSource.url : `${STREAM_PROXY_BASE}/stream?url=${encodeURIComponent(selectedSource.url)}`;
+    mediaErrorRecoveryRef.current = 0;
+    networkErrorRecoveryRef.current = 0;
+
+    // Continuously track playback position so errors/failover never reset to 0:00
+    const handleTrackTime = () => {
+      if (!Number.isFinite(video.currentTime) || video.currentTime <= 1 || video.seeking) return;
+      lastKnownTimeRef.current = video.currentTime;
+      const now = Date.now();
+      if (now - lastSessionSaveAtRef.current >= 2000) {
+        lastSessionSaveAtRef.current = now;
+        saveSessionPlaybackPosition(episodeId, video.currentTime);
+      }
+    };
+    video.addEventListener("timeupdate", handleTrackTime);
+    cleanupFns.push(() => video.removeEventListener("timeupdate", handleTrackTime));
+
+    const applyPendingSeekOrResume = () => {
+      const targetSeek = pendingAutoSeekRef.current;
+      if (targetSeek > 1 && video.readyState >= 1) {
+        if (Math.abs(video.currentTime - targetSeek) > 2) {
+          video.currentTime = targetSeek;
+        }
+        pendingAutoSeekRef.current = 0;
+        hasResumedRef.current = true;
+        return;
+      }
+      applyResumePosition();
+    };
+
+    // Pass upstream Referer header if provided so CDN proxy uses the exact expected referer
+    let proxyUrl = selectedSource.url;
+    if (!proxyUrl.includes("/api/proxy")) {
+      const proxyParams = new URLSearchParams({ url: selectedSource.url });
+      if (upstreamReferer) {
+        proxyParams.set("referer", upstreamReferer);
+      }
+      proxyUrl = `${STREAM_PROXY_BASE}/stream?${proxyParams.toString()}`;
+    }
 
     if (selectedSource.isM3U8 && Hls.isSupported()) {
       resetHlsQualities();
+      const initialStartPosition = pendingAutoSeekRef.current > 1 ? pendingAutoSeekRef.current : -1;
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: true,
-        // Minimal retries - we handle failover ourselves
+        lowLatencyMode: false,
+        startPosition: initialStartPosition,
+        maxBufferLength: 60,
+        maxMaxBufferLength: 120,
+        backBufferLength: 30,
         fragLoadPolicy: {
           default: {
-            maxTimeToFirstByteMs: 8000,
-            maxLoadTimeMs: 30000,
+            maxTimeToFirstByteMs: 15000,
+            maxLoadTimeMs: 45000,
             timeoutRetry: {
-              maxNumRetry: 2,
-              retryDelayMs: 500,
-              maxRetryDelayMs: 1500,
+              maxNumRetry: 4,
+              retryDelayMs: 1000,
+              maxRetryDelayMs: 4000,
             },
             errorRetry: {
-              maxNumRetry: 2,
-              retryDelayMs: 500,
-              maxRetryDelayMs: 1500,
+              maxNumRetry: 4,
+              retryDelayMs: 1000,
+              maxRetryDelayMs: 4000,
+            },
+          },
+        },
+        keyLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 15000,
+            maxLoadTimeMs: 20000,
+            timeoutRetry: {
+              maxNumRetry: 4,
+              retryDelayMs: 1000,
+              maxRetryDelayMs: 4000,
+            },
+            errorRetry: {
+              maxNumRetry: 4,
+              retryDelayMs: 1000,
+              maxRetryDelayMs: 4000,
             },
           },
         },
         manifestLoadPolicy: {
           default: {
-            maxTimeToFirstByteMs: 8000,
-            maxLoadTimeMs: 15000,
+            maxTimeToFirstByteMs: 15000,
+            maxLoadTimeMs: 20000,
             timeoutRetry: {
-              maxNumRetry: 1,
-              retryDelayMs: 500,
-              maxRetryDelayMs: 1000,
+              maxNumRetry: 3,
+              retryDelayMs: 1000,
+              maxRetryDelayMs: 4000,
             },
             errorRetry: {
-              maxNumRetry: 1,
-              retryDelayMs: 500,
-              maxRetryDelayMs: 1000,
+              maxNumRetry: 3,
+              retryDelayMs: 1000,
+              maxRetryDelayMs: 4000,
             },
           },
         },
@@ -621,60 +832,127 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
 
         video.play().catch(() => {});
         setIsSwitchingQuality(false);
-        applyResumePosition();
-        try {
-          sessionStorage.removeItem(`niganime_failover_${episodeId}`);
-        } catch {}
+        applyPendingSeekOrResume();
+      };
+
+      const handleLoadedMetadata = () => {
+        applyPendingSeekOrResume();
+      };
+
+      const handleFragBuffered = () => {
+        mediaErrorRecoveryRef.current = 0;
+        networkErrorRecoveryRef.current = 0;
+        if (!stablePlaybackTimerRef.current) {
+          stablePlaybackTimerRef.current = setTimeout(() => {
+            stablePlaybackTimerRef.current = null;
+            attemptedServersRef.current.clear();
+            sourceRefreshAttemptedRef.current = false;
+            failoverAttemptedRef.current = false;
+          }, 15000);
+        }
       };
 
       const handleLevelSwitched = () => setIsSwitchingQuality(false);
 
       hls.on(Hls.Events.ERROR, (_, data) => {
-        if (data.fatal) {
-          console.error('HLS Fatal Error:', data.type, data.details);
+        if (!data.fatal) return;
 
-          // Immediately trigger failover on any fatal error
-          if (!failoverAttemptedRef.current) {
-            const nextServer = server.toLowerCase() === 'hd-2' ? 'hd-1' : 'hd-2';
-            triggerFailover(nextServer);
-          } else {
-            setError('Video playback error. Coba server lain atau gunakan External Player.');
+        console.error("HLS Fatal Error:", data.type, data.details);
+        capturePlaybackPositionRef.current();
+
+        // Recover media errors in-place (keeps playback position intact)
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaErrorRecoveryRef.current < 2) {
+          mediaErrorRecoveryRef.current += 1;
+          console.warn(`Attempting in-place HLS media recovery (${mediaErrorRecoveryRef.current}/2)...`);
+          if (mediaErrorRecoveryRef.current === 2) {
+            hls.swapAudioCodec();
           }
+          hls.recoverMediaError();
+          video.play().catch(() => {});
+          return;
+        }
+
+        // Retry network errors in-place before switching server
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkErrorRecoveryRef.current < 2) {
+          networkErrorRecoveryRef.current += 1;
+          const delayMs = 800 * networkErrorRecoveryRef.current;
+          console.warn(`Attempting in-place HLS network recovery (${networkErrorRecoveryRef.current}/2) in ${delayMs}ms...`);
+          if (networkRetryTimeoutRef.current) {
+            clearTimeout(networkRetryTimeoutRef.current);
+          }
+          networkRetryTimeoutRef.current = setTimeout(() => {
+            networkRetryTimeoutRef.current = null;
+            if (hlsRef.current === hls) {
+              hls.startLoad();
+              video.play().catch(() => {});
+            }
+          }, delayMs);
+          return;
+        }
+
+        // Unrecoverable error: refresh stream URL or failover in-place while preserving time
+        if (!failoverAttemptedRef.current) {
+          const nextServer = activeServerRef.current.toLowerCase() === "hd-2" ? "hd-1" : "hd-2";
+          triggerFailoverRef.current(nextServer);
+        } else {
+          setError("Video playback error. Coba server lain atau gunakan External Player.");
         }
       });
 
+      video.addEventListener("loadedmetadata", handleLoadedMetadata);
       hls.on(Hls.Events.MANIFEST_PARSED, handleManifestParsed);
+      hls.on(Hls.Events.FRAG_BUFFERED, handleFragBuffered);
       hls.on(Hls.Events.LEVEL_SWITCHED, handleLevelSwitched);
 
       cleanupFns.push(() => {
+        video.removeEventListener("loadedmetadata", handleLoadedMetadata);
         hls.off(Hls.Events.MANIFEST_PARSED, handleManifestParsed);
+        hls.off(Hls.Events.FRAG_BUFFERED, handleFragBuffered);
         hls.off(Hls.Events.LEVEL_SWITCHED, handleLevelSwitched);
         resetHlsQualities();
       });
     } else if (selectedSource.isM3U8 && video.canPlayType("application/vnd.apple.mpegurl")) {
       resetHlsQualities();
       video.src = proxyUrl;
-      video.addEventListener(
-        "loadedmetadata",
-        () => {
-          video.play().catch(() => {});
-          setIsSwitchingQuality(false);
-          applyResumePosition();
-        },
-        { once: true }
-      );
+      const handleNativeLoaded = () => {
+        applyPendingSeekOrResume();
+        video.play().catch(() => {});
+        setIsSwitchingQuality(false);
+      };
+      const handleNativeError = () => {
+        capturePlaybackPositionRef.current();
+        if (!failoverAttemptedRef.current) {
+          const nextServer = activeServerRef.current.toLowerCase() === "hd-2" ? "hd-1" : "hd-2";
+          triggerFailoverRef.current(nextServer);
+        }
+      };
+      video.addEventListener("loadedmetadata", handleNativeLoaded, { once: true });
+      video.addEventListener("error", handleNativeError);
+      cleanupFns.push(() => {
+        video.removeEventListener("loadedmetadata", handleNativeLoaded);
+        video.removeEventListener("error", handleNativeError);
+      });
     } else {
       resetHlsQualities();
       video.src = proxyUrl;
       video.load();
-      video.addEventListener(
-        "canplay",
-        () => {
-          setIsSwitchingQuality(false);
-          applyResumePosition();
-        },
-        { once: true }
-      );
+      const handleCanPlay = () => {
+        setIsSwitchingQuality(false);
+        applyPendingSeekOrResume();
+      };
+      const handleNativeError = () => {
+        capturePlaybackPositionRef.current();
+        if (!failoverAttemptedRef.current) {
+          const nextServer = activeServerRef.current.toLowerCase() === "hd-2" ? "hd-1" : "hd-2";
+          triggerFailoverRef.current(nextServer);
+        }
+      };
+      video.addEventListener("canplay", handleCanPlay, { once: true });
+      video.addEventListener("error", handleNativeError);
+      cleanupFns.push(() => {
+        video.removeEventListener("canplay", handleCanPlay);
+        video.removeEventListener("error", handleNativeError);
+      });
       video.play().catch(() => {});
     }
 
@@ -687,13 +965,21 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      if (networkRetryTimeoutRef.current) {
+        clearTimeout(networkRetryTimeoutRef.current);
+        networkRetryTimeoutRef.current = null;
+      }
+      if (stablePlaybackTimerRef.current) {
+        clearTimeout(stablePlaybackTimerRef.current);
+        stablePlaybackTimerRef.current = null;
+      }
       // Clear failover timeout if exists
       if (failoverIntervalRef.current) {
         clearTimeout(failoverIntervalRef.current);
         failoverIntervalRef.current = null;
       }
     };
-  }, [selectedSource]);
+  }, [selectedSource, episodeId, upstreamReferer]);
 
   useEffect(() => {
     const handleKeyPress = (e: KeyboardEvent) => {
@@ -921,6 +1207,19 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
     setSelectedSubtitle(index);
   };
 
+  const handleRetry = () => {
+    attemptedServersRef.current.clear();
+    sourceRefreshAttemptedRef.current = false;
+    failoverAttemptedRef.current = false;
+    mediaErrorRecoveryRef.current = 0;
+    networkErrorRecoveryRef.current = 0;
+    if (lastKnownTimeRef.current > 1) {
+      pendingAutoSeekRef.current = lastKnownTimeRef.current;
+    }
+    setError(null);
+    setSourceRetryKey((prev) => prev + 1);
+  };
+
   const contextValue: VideoPlayerContextValue = {
     videoRef,
     isLoading,
@@ -950,10 +1249,12 @@ export default function VideoPlayer({ episodeId, server, category, episodeNumber
     showFailoverPopup,
     failoverCountdown,
     failoverTargetServer,
+    activeServer,
     showResumePrompt,
     savedPosition: savedPositionRef.current,
     handleResume,
     handleStartOver,
+    handleRetry,
   };
 
   return (
@@ -994,10 +1295,12 @@ export function VideoSurface() {
     showFailoverPopup,
     failoverCountdown,
     failoverTargetServer,
+    activeServer,
     showResumePrompt,
     savedPosition,
     handleResume,
     handleStartOver,
+    handleRetry,
   } = useVideoPlayerContext();
 
   // External embed player fallback
@@ -1029,7 +1332,9 @@ export function VideoSurface() {
           <div className="bg-[#1a2332] border border-[#f5c518] rounded-xl px-5 py-3 shadow-2xl flex items-center gap-3">
             <div className="w-5 h-5 border-2 border-[#f5c518] border-t-transparent rounded-full animate-spin flex-shrink-0" />
             <span className="text-white text-sm font-medium">
-              Server error — switching to {failoverTargetServer.toUpperCase()}...
+              {failoverTargetServer.toLowerCase() === activeServer.toLowerCase()
+                ? `Reconnecting ${failoverTargetServer.toUpperCase()} stream...`
+                : `Server error — switching to ${failoverTargetServer.toUpperCase()}...`}
             </span>
           </div>
         </div>
@@ -1059,7 +1364,7 @@ export function VideoSurface() {
                 Use External Player
               </button>
               <button
-                onClick={() => window.location.reload()}
+                onClick={handleRetry}
                 className="px-4 py-2 bg-[#1a2332] hover:bg-[#232d3f] text-white font-medium rounded-lg transition-colors"
               >
                 Retry
